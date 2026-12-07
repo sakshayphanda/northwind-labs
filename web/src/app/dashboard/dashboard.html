@@ -1,0 +1,185 @@
+<a class="skip-link" href="#overview">Skip to overview</a>
+<aside class="sidebar">
+  <a class="brand" href="#overview">
+    <span class="brand-icon" aria-hidden="true"><span></span><span></span><span></span></span>
+    <span>Northwind Labs<small>Compute platform</small></span>
+  </a>
+  <nav aria-label="Dashboard sections">
+    @for (item of sections; track item.id) {
+      @let isCurrent = section() === item.id;
+      <a [attr.href]="'#' + item.id" [class.active]="isCurrent" [attr.aria-current]="isCurrent ? 'location' : null">
+        <span class="nav-icon" [class]="item.icon" aria-hidden="true">{{ item.glyph }}</span>{{ item.label }}
+      </a>
+    }
+  </nav>
+  <div class="sidebar-footer"><span class="status-dot"></span>Simulation workspace</div>
+</aside>
+
+<main id="overview" tabindex="-1">
+  <header class="topbar">
+    <span>GPU Job Broker</span>
+    @if (state(); as dashboard) {
+      <div class="clock">
+        <span>Simulated clock</span>
+        <time>{{ dashboard.now * 1000 | date:'dd MMM yyyy, HH:mm':'UTC' }} UTC</time>
+      </div>
+    }
+  </header>
+
+  <div class="content">
+    <div class="page-heading">
+      <div>
+        <h1>Cluster overview</h1>
+        <p>Monitor jobs, GPU capacity, and spend across teams.</p>
+      </div>
+      <div class="actions">
+        <button type="button" class="button secondary refresh" (click)="refresh()" [disabled]="busy()" aria-label="Refresh dashboard" title="Refresh dashboard">↻</button>
+        <button type="button" class="button secondary" (click)="advance()" [disabled]="busy() || !state()"><span aria-hidden="true">››</span> Advance 5 min</button>
+        <button type="button" class="button primary" (click)="openSubmission(submissionDialog)" [disabled]="busy() || !state()"><span aria-hidden="true">+</span> New job</button>
+      </div>
+    </div>
+
+    @if (error()) {
+      <p class="error" role="alert">{{ error() }}</p>
+    }
+
+    @if (state(); as dashboard) {
+      <section class="metrics" aria-label="Cluster summary">
+        <article class="metric">
+          <div class="metric-header"><span>Queued jobs</span><span class="metric-icon lavender" aria-hidden="true">≡</span></div>
+          <strong>{{ queued() }}</strong><small>Awaiting GPU capacity</small>
+        </article>
+        <article class="metric">
+          <div class="metric-header"><span>Running jobs</span><span class="metric-icon green" aria-hidden="true">▶</span></div>
+          <strong>{{ running() }}</strong><small>Across {{ nodes().length }} provisioned nodes</small>
+        </article>
+        <article class="metric">
+          <div class="metric-header"><span>GPU utilization</span><span class="metric-icon blue" aria-hidden="true">▥</span></div>
+          <strong>{{ (capacity() ? 100 * used() / capacity() : 0) | number:'1.0-0' }}<span class="unit">%</span></strong>
+          <small>{{ used() }} of {{ capacity() }} ready GPUs in use</small>
+        </article>
+        <article class="metric">
+          <div class="metric-header"><span>Window spend</span><span class="metric-icon amber" aria-hidden="true">$</span></div>
+          <strong>{{ dashboard.cost.cost_usd | currency:'USD' }}</strong>
+          <small>{{ dashboard.cost.gpu_hours | number:'1.1-1' }} GPU-hours consumed</small>
+        </article>
+      </section>
+
+      <div class="operations">
+        <section class="panel" id="queue" tabindex="-1" aria-labelledby="queue-heading" [class.selected-panel]="section() === 'queue'">
+          <header class="panel-header">
+            <div><h2 id="queue-heading">Job queue</h2><p>View queued, running, and completed jobs.</p></div>
+            <select aria-label="Filter jobs by team" #teamSelect [value]="team()" (change)="team.set(teamSelect.value)">
+              <option value="">All teams</option>
+              @for (name of teams(); track name) { <option [value]="name">{{ name | titlecase }}</option> }
+            </select>
+          </header>
+          <div class="tabs" aria-label="Job status">
+            <button type="button" [class.selected]="tab() === 'queued'" [attr.aria-pressed]="tab() === 'queued'" (click)="tab.set('queued')">Queued <span>{{ queued() }}</span></button>
+            <button type="button" [class.selected]="tab() === 'running'" [attr.aria-pressed]="tab() === 'running'" (click)="tab.set('running')">Running <span>{{ running() }}</span></button>
+            <button type="button" [class.selected]="tab() === 'history'" [attr.aria-pressed]="tab() === 'history'" (click)="tab.set('history')">History</button>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-labelledby="queue-heading">
+            <table>
+              <thead><tr><th scope="col">Job</th><th scope="col">Team</th><th scope="col">GPUs</th><th scope="col">Priority</th><th scope="col">{{ tab() === 'queued' ? 'Wait' : 'Status' }}</th><th scope="col"><span class="sr-only">Action</span></th></tr></thead>
+              <tbody>
+                @for (job of visibleJobs(); track job.id) {
+                  <tr>
+                    <td class="identifier">{{ jobId(job.id) }}</td>
+                    <td>{{ job.team | titlecase }}</td>
+                    <td>{{ job.gpus }}</td>
+                    <td><span class="badge" [class]="job.priority">{{ job.priority | titlecase }}</span></td>
+                    <td>
+                      @if (tab() === 'queued') { {{ wait(job, dashboard.now) }} min }
+                      @else { <span class="badge" [class]="job.status">{{ job.status | titlecase }}</span> }
+                    </td>
+                    <td>
+                      @if (tab() !== 'history') {
+                        <button type="button" class="text-button" [attr.aria-label]="'Cancel job ' + jobId(job.id)" (click)="cancel(job)" [disabled]="busy()">Cancel</button>
+                      }
+                    </td>
+                  </tr>
+                } @empty {
+                  <tr><td colspan="6" class="empty">No {{ tab() === 'history' ? 'completed' : tab() }} jobs{{ team() ? ' for this team' : '' }}.</td></tr>
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" id="nodes" tabindex="-1" aria-labelledby="nodes-heading" [class.selected-panel]="section() === 'nodes'">
+          <header class="panel-header">
+            <div><h2 id="nodes-heading">Node pool</h2><p>GPU capacity by node.</p></div>
+            <span class="count">{{ nodes().length }} / {{ dashboard.node_limit }} nodes</span>
+          </header>
+          <div class="node-list" tabindex="0" role="region" aria-labelledby="nodes-heading">
+            @for (node of nodes(); track node.id) {
+              <article class="node">
+                <span class="node-icon nodes-icon" aria-hidden="true"></span>
+                <div class="node-detail">
+                  <strong>{{ nodeId(node.id) }}</strong>
+                  <small>{{ node.type }} · {{ node.team | titlecase }}</small>
+                  <meter [min]="0" [max]="node.gpus" [value]="node.used_gpus" [attr.aria-label]="'GPU use on ' + nodeId(node.id)"></meter>
+                </div>
+                <div class="node-state">
+                  <span class="badge" [class]="node.status">{{ node.status | titlecase }}</span>
+                  <small>{{ node.used_gpus }} / {{ node.gpus }} GPUs</small>
+                </div>
+              </article>
+            } @empty {
+              <p class="empty">No live nodes. Submit a job to provision capacity.</p>
+            }
+          </div>
+        </section>
+      </div>
+
+      <section class="panel cost-panel" id="cost" tabindex="-1" aria-labelledby="cost-heading" [class.selected-panel]="section() === 'cost'">
+        <header class="panel-header">
+          <div><h2 id="cost-heading">Cost by team</h2><p>Includes provisioning, idle time, and node minimum charges.</p></div>
+          <select aria-label="Cost reporting window" #windowSelect [value]="windowSeconds()" [disabled]="busy()" (change)="changeWindow(windowSelect.value)">
+            <option value="0">All time</option>
+            <option value="3600">Last hour</option>
+            <option value="86400">Last 24 hours</option>
+          </select>
+        </header>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="cost-heading">
+          <table class="cost-table">
+            <thead><tr><th scope="col">Team</th><th scope="col">Share of spend</th><th scope="col">GPU-hours</th><th scope="col">Cost (USD)</th></tr></thead>
+            <tbody>
+              @for (cost of costRows(); track cost.team) {
+                @let share = dashboard.cost.cost_usd ? cost.cost_usd / dashboard.cost.cost_usd : 0;
+                <tr>
+                  <td class="cost-team">{{ cost.team | titlecase }}</td>
+                  <td><div class="share"><span class="share-track" aria-hidden="true"><span [style.width.%]="100 * share"></span></span><span>{{ 100 * share | number:'1.0-0' }}%</span></div></td>
+                  <td>{{ cost.gpu_hours | number:'1.2-2' }}</td>
+                  <td>{{ cost.cost_usd | currency:'USD' }}</td>
+                </tr>
+              } @empty {
+                <tr><td colspan="4" class="empty">No spend in this reporting window.</td></tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+    } @else if (busy()) {
+      <p class="loading" role="status">Loading broker state…</p>
+    }
+  </div>
+</main>
+
+<dialog #submissionDialog aria-labelledby="submission-title">
+  <form #submissionForm (submit)="submit($event, submissionForm, submissionDialog)">
+    <header><h2 id="submission-title">Submit a GPU job</h2><button type="button" class="button secondary" (click)="submissionDialog.close()" aria-label="Close job form" [disabled]="busy()">×</button></header>
+    <label>Team<input name="team" required maxlength="64" placeholder="e.g. vision" autofocus></label>
+    <div class="form-grid">
+      <label>GPUs<select name="gpus"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+      <label>Estimated minutes<input name="estimated_minutes" type="number" required min="1" max="525600" value="30"></label>
+    </div>
+    <label>Priority<select name="priority"><option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option></select></label>
+    @if (formError()) { <p class="error" role="alert">{{ formError() }}</p> }
+    <footer>
+      <button type="button" class="button secondary" (click)="submissionDialog.close()" [disabled]="busy()">Close</button>
+      <button type="submit" class="button primary" [disabled]="busy()">Submit job</button>
+    </footer>
+  </form>
+</dialog>
