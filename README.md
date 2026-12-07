@@ -4,26 +4,30 @@ The broker assigns simulated GPU jobs to team-owned nodes and tracks their cost.
 
 ## Run locally
 
-Use Python 3.10+ and Node.js 22.22.3+, 24.15.0+, or 26.x. The API uses the Python standard library.
+Use Python 3.10+ and Node.js 22.22.3+, 24.15.0+, or 26.x.
 
 ```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 npm --prefix web ci
 npm --prefix web run build
-python3 -m broker.api --demo --db demo.sqlite3
+python -m broker.api --demo --db demo.sqlite3
 ```
 
 Open [the dashboard](http://127.0.0.1:8000). **Advance 5 min** moves the simulated clock, and **New job** submits a job for any team. The demo seeds a new database with the first 14 valid trace submissions. Omit `--demo` and use a different database to start with an empty cluster. Use the same database when restarting. `--idle-minutes` configures the idle threshold (10 by default) when creating a database.
 
 ```sh
-python3 -m unittest discover -v
-python3 -m broker.replay
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -v
+python -m broker.replay
 ```
 
 For Angular development, run `npm --prefix web start` alongside the API and open [the development dashboard](http://localhost:4200).
 
 ## HTTP API
 
-All routes are rooted at `/api`. Send request bodies as UTF-8 JSON with `Content-Type: application/json`. Response timestamps are Unix seconds in UTC.
+FastAPI routes are defined in `broker/api.py` and are rooted at `/api`. Try them in the [interactive API docs](http://127.0.0.1:8000/docs). Send request bodies as UTF-8 JSON with `Content-Type: application/json`. Response timestamps are Unix seconds in UTC.
 
 | Method | Route | Behavior |
 | --- | --- | --- |
@@ -76,4 +80,4 @@ Both policies consumed 2,092.37 GPU-hours. Fair scheduling lowered every team's 
 
 ## Scope and AI use
 
-This implementation uses on-demand nodes. Interruptible nodes, production authentication, and real cloud integrations are outside the simulator's scope. ChatGPT Codex generated the application, analyzed the trace, and verified the build and behavior. The AI-assisted work took about 10 minutes on 7 December 2026, from around 20:45 to 20:55 IST.
+This implementation uses on-demand nodes. Interruptible nodes, production authentication, and real cloud integrations are outside the simulator's scope. ChatGPT Codex generated the application, analyzed the trace, and verified the build and behavior. The initial AI-assisted build took about 10 minutes on 7 December 2026, from around 20:45 to 20:55 IST.

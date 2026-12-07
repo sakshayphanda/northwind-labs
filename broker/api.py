@@ -1,170 +1,159 @@
-"""Run the HTTP API and serve the built Angular dashboard."""
+"""FastAPI endpoints and the local dashboard server."""
 
 import argparse
-import json
-import mimetypes
+import asyncio
+import logging
 import sqlite3
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from typing import Annotated, Literal
+
+import uvicorn
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field, StrictInt, StrictStr
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .replay import demo, timestamp
-from .simulation import Broker, COMPLETION_OUTCOMES, Conflict, NODE_LIMIT
+from .simulation import Broker, Conflict, NODE_LIMIT
 from .store import Store
 
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web" / "dist" / "broker" / "browser"
-API_PREFIX = "/api/"
 MAX_REQUEST_BODY_BYTES = 8192
 MAX_CLOCK_ADVANCE_SECONDS = 7 * 86400
+logger = logging.getLogger(__name__)
 
 
-class RequestError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
+class JobSubmission(BaseModel):
+    team: StrictStr
+    gpus: StrictInt
+    estimated_minutes: StrictInt
+    priority: Literal["low", "normal", "high"] = "normal"
 
 
-class Handler(BaseHTTPRequestHandler):
-    timeout = 10
+class JobCompletion(BaseModel):
+    outcome: Literal["succeeded", "failed"]
 
-    def send_bytes(self, status, payload, content_type):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(payload)
 
-    def send_json(self, status, value):
-        self.send_bytes(status, json.dumps(value).encode("utf-8"), "application/json; charset=utf-8")
+class ClockAdvance(BaseModel):
+    seconds: Annotated[int, Field(strict=True, ge=1, le=MAX_CLOCK_ADVANCE_SECONDS)]
 
-    def json_body(self):
-        lengths = self.headers.get_all("Content-Length", ["0"])
-        if (self.headers.get("Transfer-Encoding") or len(lengths) != 1
-                or not lengths[0].isascii() or not lengths[0].isdigit()):
-            raise ValueError("Provide a single valid Content-Length for the request body")
-        length = int(lengths[0])
-        if length == 0:
-            return {}
-        if length > MAX_REQUEST_BODY_BYTES:
-            raise RequestError(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            )
-        if self.headers.get_content_type() != "application/json":
-            raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Use Content-Type: application/json")
-        data = self.rfile.read(length)
-        if len(data) != length:
-            raise ValueError("Incomplete request body")
-        try:
-            body = json.loads(data.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:
-            raise ValueError("Provide valid UTF-8 JSON") from exc
-        if not isinstance(body, dict):
-            raise ValueError("Provide a JSON object")
-        return body
 
-    def serve_static(self, path):
-        if path == "/":
-            path = "/index.html"
-        target = (WEB_ROOT / unquote(path).lstrip("/")).resolve()
-        if target.is_relative_to(WEB_ROOT) and target.is_file():
-            content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-            self.send_bytes(HTTPStatus.OK, target.read_bytes(), content_type)
-        elif path == "/index.html":
-            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Build the dashboard with npm --prefix web run build"})
+class ApiError(BaseModel):
+    error: str
+
+
+class JsonRoute(APIRoute):
+    """Bound and validate JSON before FastAPI parses the typed input."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+        if "POST" not in self.methods:
+            return handle
+
+        async def handle_json(request: Request):
+            lengths = request.headers.getlist("content-length") or ["0"]
+            if (request.headers.get("transfer-encoding") or len(lengths) != 1
+                    or not lengths[0].isascii() or not lengths[0].isdigit()):
+                raise HTTPException(400, "Provide a single valid Content-Length for the request body")
+            length = int(lengths[0])
+            if length > MAX_REQUEST_BODY_BYTES:
+                raise HTTPException(413, f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes")
+            if length:
+                content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+                if content_type != "application/json":
+                    raise HTTPException(415, "Use Content-Type: application/json")
+                try:
+                    data = await asyncio.wait_for(request.body(), timeout=10)
+                except asyncio.TimeoutError as exc:
+                    raise HTTPException(408, "Timed out reading the request body") from exc
+                if len(data) != length:
+                    raise HTTPException(400, "Incomplete request body")
+                try:
+                    data.decode("utf-8")
+                    body = await request.json()
+                except (ValueError, RecursionError) as exc:
+                    raise HTTPException(400, "Provide valid UTF-8 JSON") from exc
+                if not isinstance(body, dict):
+                    raise HTTPException(400, "Provide a JSON object")
+            return await handle(request)
+
+        return handle_json
+
+
+def get_store(request: Request) -> Store:
+    return request.app.state.store
+
+
+BrokerStore = Annotated[Store, Depends(get_store)]
+router = APIRouter(
+    route_class=JsonRoute,
+    responses={"4XX": {"model": ApiError, "description": "Invalid request or job state"}},
+)
+
+
+@router.post("/api/jobs", status_code=201, responses={200: {"description": "Existing job returned"}})
+def submit_job(
+    payload: JobSubmission,
+    response: Response,
+    store: BrokerStore,
+    key: Annotated[str, Header(alias="Idempotency-Key")],
+):
+    with store.broker(write=True) as broker:
+        job, created = broker.submit(
+            payload.team, payload.gpus, payload.estimated_minutes, payload.priority, key,
+        )
+        if created:
+            broker.schedule()
         else:
-            self.send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            response.status_code = HTTPStatus.OK
+        return job.public()
 
-    def dispatch(self):
-        try:
-            url = urlsplit(self.path)
-            if not url.path.startswith(API_PREFIX):
-                if self.command == "GET":
-                    self.serve_static(url.path)
-                    return
-                raise RequestError(HTTPStatus.NOT_FOUND, "Not found")
 
-            parts = url.path.removeprefix(API_PREFIX).split("/")
-            write = self.command == "POST"
-            body = self.json_body() if write else {}
-            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=32)
-            with self.server.store.broker(write=write) as broker:
-                if write:
-                    status, result = self.write_route(broker, parts, body)
-                else:
-                    status, result = self.read_route(broker, parts, query)
-        except RequestError as exc:
-            status, result = exc.status, {"error": str(exc)}
-        except (ValueError, OverflowError) as exc:
-            status, result = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
-        except Conflict as exc:
-            status, result = HTTPStatus.CONFLICT, {"error": str(exc)}
-        except sqlite3.OperationalError as exc:
-            self.log_error("SQLite operation failed: %s", exc)
-            status, result = HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Database unavailable. Retry shortly."}
-        self.send_json(status, result)
+@router.get("/api/jobs/{job_id}")
+def get_job(job_id: str, store: BrokerStore):
+    with store.broker() as broker:
+        return find_job(broker, job_id).public()
 
-    do_GET = do_POST = dispatch
 
-    def read_route(self, broker, parts, query):
-        match parts:
-            case ["state"]:
-                return HTTPStatus.OK, self.dashboard_state(broker, self.cost_report(broker, query))
-            case ["cost"]:
-                return HTTPStatus.OK, self.cost_report(broker, query)
-            case ["queue"]:
-                return HTTPStatus.OK, self.queued_jobs(broker)
-            case ["nodes"]:
-                return HTTPStatus.OK, self.nodes(broker, history=query.get("history") == ["true"])
-            case ["jobs", job_id]:
-                return HTTPStatus.OK, self.find_job(broker, job_id).public()
-            case _:
-                raise RequestError(HTTPStatus.NOT_FOUND, "Not found")
+@router.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, store: BrokerStore):
+    return finish_job(store, job_id, "cancelled")
 
-    def write_route(self, broker, parts, body):
-        match parts:
-            case ["jobs"]:
-                job, created = broker.submit(
-                    body.get("team"), body.get("gpus"), body.get("estimated_minutes"),
-                    body.get("priority", "normal"), self.headers.get("Idempotency-Key"),
-                )
-                if created:
-                    broker.schedule()
-                return (HTTPStatus.CREATED if created else HTTPStatus.OK), job.public()
-            case ["clock", "advance"]:
-                seconds = body.get("seconds")
-                if type(seconds) is not int or not 1 <= seconds <= MAX_CLOCK_ADVANCE_SECONDS:
-                    raise ValueError(f"seconds must be an integer from 1 to {MAX_CLOCK_ADVANCE_SECONDS}")
-                broker.advance(broker.now + seconds)
-                return HTTPStatus.OK, {"now": broker.now}
-            case ["jobs", job_id, ("cancel" | "complete") as action]:
-                job = self.find_job(broker, job_id)
-                outcome = "cancelled"
-                if action == "complete":
-                    outcome = body.get("outcome")
-                    if outcome not in COMPLETION_OUTCOMES:
-                        raise ValueError("outcome must be succeeded or failed")
-                broker.finish(job, outcome)
-                broker.schedule()
-                return HTTPStatus.OK, job.public()
-            case _:
-                raise RequestError(HTTPStatus.NOT_FOUND, "Not found")
 
-    @staticmethod
-    def cost_report(broker, query):
-        start = timestamp(query["start"][0]) if "start" in query else broker.origin
-        end = timestamp(query["end"][0]) if "end" in query else broker.now
-        if "lookback" in query and "start" not in query:
-            seconds = int(query["lookback"][0])
-            if seconds <= 0:
-                raise ValueError("lookback must be a positive number of seconds")
-            start = end - seconds
-        return broker.cost(start, end)
+@router.post("/api/jobs/{job_id}/complete")
+def complete_job(job_id: str, payload: JobCompletion, store: BrokerStore):
+    return finish_job(store, job_id, payload.outcome)
 
-    def dashboard_state(self, broker, report):
+
+@router.get("/api/queue")
+def list_queue(store: BrokerStore):
+    with store.broker() as broker:
+        return queued_jobs(broker)
+
+
+@router.get("/api/nodes")
+def list_nodes(store: BrokerStore, history: str | None = None):
+    with store.broker() as broker:
+        return public_nodes(broker, history=history == "true")
+
+
+@router.get("/api/cost")
+def get_cost(
+    store: BrokerStore, start: str | None = None, end: str | None = None, lookback: str | None = None,
+):
+    with store.broker() as broker:
+        return cost_report(broker, start, end, lookback)
+
+
+@router.get("/api/state")
+def get_dashboard_state(
+    store: BrokerStore, start: str | None = None, end: str | None = None, lookback: str | None = None,
+):
+    with store.broker() as broker:
+        report = cost_report(broker, start, end, lookback)
         other_jobs = [
             job.public() for job in reversed(broker.jobs.values()) if job.status != "queued"
         ]
@@ -173,36 +162,106 @@ class Handler(BaseHTTPRequestHandler):
             "origin": broker.origin,
             "node_limit": NODE_LIMIT,
             "idle_minutes": broker.idle_seconds // 60,
-            "jobs": self.queued_jobs(broker) + other_jobs,
-            "nodes": self.nodes(broker),
+            "jobs": queued_jobs(broker) + other_jobs,
+            "nodes": public_nodes(broker),
             "cost": report,
         }
 
-    @staticmethod
-    def find_job(broker, job_id):
-        if not job_id.isascii() or not job_id.isdigit():
-            raise RequestError(HTTPStatus.NOT_FOUND, "Not found")
-        job = broker.jobs.get(int(job_id))
-        if job is None:
-            raise RequestError(HTTPStatus.NOT_FOUND, "Job not found")
-        return job
 
-    @staticmethod
-    def queued_jobs(broker):
-        queue = (job for job in broker.jobs.values() if job.status == "queued")
-        return [job.public() for job in sorted(queue, key=broker.queue_order)]
-
-    @staticmethod
-    def nodes(broker, history=False):
-        used = broker.used_gpus()
-        nodes = broker.nodes.values() if history else broker.active_nodes()
-        return [node.public(used.get(node.id, 0)) for node in nodes]
+@router.post("/api/clock/advance")
+def advance_clock(payload: ClockAdvance, store: BrokerStore):
+    with store.broker(write=True) as broker:
+        broker.advance(broker.now + payload.seconds)
+        return {"now": broker.now}
 
 
-def make_server(address, store):
-    server = ThreadingHTTPServer(address, Handler)
-    server.store = store
-    return server
+def find_job(broker: Broker, job_id: str):
+    if not job_id.isascii() or not job_id.isdigit():
+        raise HTTPException(404, "Not found")
+    job = broker.jobs.get(int(job_id))
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return job
+
+
+def finish_job(store: Store, job_id: str, outcome: str):
+    with store.broker(write=True) as broker:
+        job = find_job(broker, job_id)
+        broker.finish(job, outcome)
+        broker.schedule()
+        return job.public()
+
+
+def queued_jobs(broker: Broker):
+    queue = (job for job in broker.jobs.values() if job.status == "queued")
+    return [job.public() for job in sorted(queue, key=broker.queue_order)]
+
+
+def public_nodes(broker: Broker, history: bool = False):
+    used = broker.used_gpus()
+    nodes = broker.nodes.values() if history else broker.active_nodes()
+    return [node.public(used.get(node.id, 0)) for node in nodes]
+
+
+def cost_report(broker: Broker, start: str | None, end: str | None, lookback: str | None):
+    first = broker.origin if start is None else timestamp(start)
+    last = broker.now if end is None else timestamp(end)
+    if lookback is not None and start is None:
+        seconds = int(lookback)
+        if seconds <= 0:
+            raise ValueError("lookback must be a positive number of seconds")
+        first = last - seconds
+    return broker.cost(first, last)
+
+
+def create_app(store: Store) -> FastAPI:
+    app = FastAPI(title="Northwind Labs GPU Job Broker")
+    app.state.store = store
+    app.include_router(router)
+
+    @app.middleware("http")
+    async def response_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, exc: RequestValidationError):
+        error = exc.errors()[0]
+        field = ".".join(str(part) for part in error["loc"])
+        return JSONResponse({"error": f"{field}: {error['msg']}"}, status_code=400)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, exc: StarletteHTTPException):
+        return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+    @app.exception_handler(OverflowError)
+    @app.exception_handler(ValueError)
+    async def invalid_input(_request: Request, exc: Exception):
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.exception_handler(Conflict)
+    async def conflict(_request: Request, exc: Conflict):
+        return JSONResponse({"error": str(exc)}, status_code=409)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def database_unavailable(_request: Request, exc: sqlite3.OperationalError):
+        logger.error("SQLite operation failed: %s", exc)
+        return JSONResponse({"error": "Database unavailable. Retry shortly."}, status_code=503)
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST"], include_in_schema=False)
+    def dashboard_asset(path: str, request: Request):
+        if request.method == "POST" or path.startswith("api/"):
+            raise HTTPException(404, "Not found")
+        target = (WEB_ROOT / (path or "index.html")).resolve()
+        if target.is_relative_to(WEB_ROOT) and target.is_file():
+            return FileResponse(target)
+        if not path or path == "index.html":
+            raise HTTPException(404, "Build the dashboard with npm --prefix web run build")
+        raise HTTPException(404, "Not found")
+
+    return app
 
 
 def main():
@@ -219,12 +278,8 @@ def main():
     initial = demo(args.idle_minutes, args.seed) if args.demo else Broker(
         timestamp("2025-03-03T00:00:00Z"), args.idle_minutes, seed=args.seed,
     )
-    with make_server((args.host, args.port), Store(args.db, initial)) as server:
-        print(f"GPU Job Broker available at http://{args.host}:{server.server_port}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+    app = create_app(Store(args.db, initial))
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

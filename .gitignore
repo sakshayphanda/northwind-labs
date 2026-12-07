@@ -1,4 +1,5 @@
 __pycache__/
+.venv/
 *.sqlite3
 *.sqlite3-*
 web/.angular/

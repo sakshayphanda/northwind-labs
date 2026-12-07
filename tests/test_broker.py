@@ -3,11 +3,11 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
 
-from broker.api import make_server
+from fastapi.testclient import TestClient
+
+from broker.api import create_app
 from broker.replay import TRACE, load_trace, replay
 from broker.simulation import Broker, CapacityUnavailable, Conflict, Node
 from broker.store import Store
@@ -170,31 +170,20 @@ class HttpTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "broker.sqlite3"
-        self.start_server()
-        self.addCleanup(self.stop_server)
+        self.open_client()
+        self.addCleanup(lambda: self.client.close())
 
-    def start_server(self):
-        self.server = make_server(("127.0.0.1", 0), Store(self.path, Broker(1740960000, seed=0)))
-        self.thread = Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def stop_server(self):
-        self.server.shutdown()
-        self.thread.join()
-        self.server.server_close()
+    def open_client(self):
+        store = Store(self.path, Broker(1740960000, seed=0))
+        self.client = TestClient(create_app(store))
 
     def request(self, method, route, body=None, key=None, content_type="application/json"):
-        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
-        try:
-            headers = {"Content-Type": content_type}
-            if key is not None:
-                headers["Idempotency-Key"] = key
-            path = route if route.startswith("/") else f"/api/{route}"
-            conn.request(method, path, json.dumps(body) if body is not None else None, headers)
-            response = conn.getresponse()
-            return response.status, json.loads(response.read())
-        finally:
-            conn.close()
+        headers = {"Content-Type": content_type}
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        path = route if route.startswith("/") else f"/api/{route}"
+        response = self.client.request(method, path, json=body, headers=headers)
+        return response.status_code, response.json()
 
     def test_concurrent_idempotency_and_restart(self):
         payload = {"team": "vision", "gpus": 2, "estimated_minutes": 30}
@@ -214,8 +203,8 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(before[1]["jobs"][0]["status"], "running")
         self.assertTrue(before[1]["nodes"])
         self.assertGreater(before[1]["cost"]["cost_usd"], 0)
-        self.stop_server()
-        self.start_server()
+        self.client.close()
+        self.open_client()
         self.assertEqual(self.request("GET", "state"), before)
         self.assertEqual(submit(0)[0], 200)
         self.assertEqual(self.request("POST", "jobs/1/complete", {"outcome": "failed"})[1]["status"], "failed")
@@ -232,6 +221,15 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "jobs", {}, content_type="text/plain")[0], 415)
         self.assertEqual(self.request("POST", "jobs", {"team": "a" * 8192})[0], 413)
         self.assertEqual(self.request("GET", "cost?start=")[0], 400)
+        self.assertEqual(self.request("POST", "unknown", {})[0], 404)
+
+    def test_openapi_lists_full_routes_and_submission_schema(self):
+        status, schema = self.request("GET", "/openapi.json")
+        self.assertEqual(status, 200)
+        submit = schema["paths"]["/api/jobs"]["post"]
+        self.assertEqual(submit["parameters"][0]["name"], "Idempotency-Key")
+        self.assertIn("application/json", submit["requestBody"]["content"])
+        self.assertEqual(self.client.get("/docs").status_code, 200)
 
     def test_write_routes_require_the_api_prefix(self):
         payload = {"team": "vision", "gpus": 1, "estimated_minutes": 30}
