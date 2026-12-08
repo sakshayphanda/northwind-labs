@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from broker.api import create_app
-from broker.replay import TRACE, load_trace, replay
+from broker.replay import TRACE, TraceSubmission, load_trace, replay, submit_trace_jobs
 from broker.simulation import Broker, CapacityUnavailable, Conflict, Node
 from broker.store import Store
 
@@ -105,8 +105,23 @@ class BrokerTests(unittest.TestCase):
         fresh, _ = broker.submit("vision", 1, 30, "high", "fresh")
         self.assertLess(broker.queue_order(old), broker.queue_order(fresh))
         peer, _ = broker.submit("speech", 1, 30, "high", "peer")
-        broker.grant("vision")
+        broker.record_team_grant("vision")
         self.assertLess(broker.queue_order(peer), broker.queue_order(old))
+
+    def test_replay_queues_same_time_submissions_before_scheduling(self):
+        broker = Broker(0)
+        broker.provider = PredictableProvider()
+        submissions = [
+            TraceSubmission(0, "vision", 2, 5, 5, "low", "succeeded"),
+            TraceSubmission(240, "vision", 1, 5, 5, "normal", "succeeded"),
+            TraceSubmission(240, "vision", 4, 5, 5, "high", "succeeded"),
+        ]
+
+        submit_trace_jobs(broker, submissions)
+
+        self.assertEqual(broker.jobs[3].started_at, 240)
+        self.assertEqual(broker.jobs[1].status, "queued")
+        self.assertEqual(broker.jobs[2].status, "queued")
 
     def test_trace_replays_failed_and_cancelled_rows_for_full_runtime(self):
         rows, stats = load_trace(TRACE)
@@ -116,7 +131,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(len(fair.jobs), 478)
         for job, row in zip(fair.jobs.values(), rows):
             self.assertEqual(job.status, row.outcome)
-            self.assertEqual(job.finished_at - job.started_at, row.actual * 60)
+            self.assertEqual(job.finished_at - job.started_at, row.actual_minutes * 60)
         self.assertAlmostEqual(fair.cost(fair.origin, fair.now)["gpu_hours"],
                                fifo.cost(fifo.origin, fifo.now)["gpu_hours"])
         self.assertFalse(fair.active_nodes())

@@ -16,7 +16,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StrictInt, StrictStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .replay import demo, timestamp
+from .replay import create_demo_broker, parse_utc_timestamp
 from .simulation import Broker, Conflict, NODE_LIMIT
 from .store import Store
 
@@ -204,8 +204,8 @@ def public_nodes(broker: Broker, history: bool = False):
 
 
 def cost_report(broker: Broker, start: str | None, end: str | None, lookback: str | None):
-    first = broker.origin if start is None else timestamp(start)
-    last = broker.now if end is None else timestamp(end)
+    first = broker.origin if start is None else parse_utc_timestamp(start)
+    last = broker.now if end is None else parse_utc_timestamp(end)
     if lookback is not None and start is None:
         seconds = int(lookback)
         if seconds <= 0:
@@ -275,9 +275,10 @@ def main():
     args = parser.parse_args()
     if args.idle_minutes < 0:
         parser.error("--idle-minutes must be nonnegative")
-    initial = demo(args.idle_minutes, args.seed) if args.demo else Broker(
-        timestamp("2025-03-03T00:00:00Z"), args.idle_minutes, seed=args.seed,
-    )
+    if args.demo:
+        initial = create_demo_broker(args.idle_minutes, args.seed)
+    else:
+        initial = Broker(parse_utc_timestamp("2025-03-03T00:00:00Z"), args.idle_minutes, seed=args.seed)
     app = create_app(Store(args.db, initial))
     uvicorn.run(app, host=args.host, port=args.port)
 

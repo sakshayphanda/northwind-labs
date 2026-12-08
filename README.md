@@ -53,6 +53,16 @@ curl -sS http://127.0.0.1:8000/api/clock/advance \
   -H 'Content-Type: application/json' -d '{"seconds":600}'
 ```
 
+## Code walkthrough
+
+Suppose Vision submits a two-GPU job. The dashboard sends it through [`BrokerApi`](web/src/app/dashboard/broker-api.ts). FastAPI validates the request, and [`submit_job()`](broker/api.py) passes it to the broker. A retry with the same key and inputs gets the original job ID.
+
+[`Broker.schedule()`](broker/simulation.py) looks for two free GPUs on one of Vision's ready nodes. It can also reserve space on a booting node. If neither has room and the cluster can launch another node, the broker requests a four-GPU node, the smallest size that fits.
+
+`Broker.advance()` jumps to each event, applies changes such as a node becoming ready or a job finishing, then runs the scheduler. [`Store.broker()`](broker/store.py) saves the result of each write request in one transaction. The cost report uses job runtime for GPU-hours and node lifetime for dollars.
+
+[`submit_trace_jobs()`](broker/replay.py) queues all CSV rows with the same timestamp before the scheduler decides which jobs to start. The trace's actual duration sets the completion time.
+
 ## Implementation decisions
 
 - **Scheduling.** A job uses one node. Each node belongs to one team throughout its lifetime. Placement uses the smallest remaining capacity on a ready node that fits, then considers free capacity on booting nodes before launching the smallest fitting type. Booting capacity is reserved for the current scheduling pass. The 10-node cap includes booting nodes. High priority affects ordering and never preempts running jobs.

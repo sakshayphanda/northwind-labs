@@ -5,6 +5,7 @@ from random import Random
 
 NODE_TYPES = {1: ("gpu-s", 100), 4: ("gpu-m", 450), 8: ("gpu-l", 850)}
 GPU_REQUESTS = (1, 2, 4, 8)
+MAX_ESTIMATED_MINUTES = 525600
 PRIORITIES = ("low", "normal", "high")
 COMPLETION_OUTCOMES = ("succeeded", "failed")
 TERMINAL = (*COMPLETION_OUTCOMES, "cancelled")
@@ -13,6 +14,8 @@ MINIMUM_SECONDS = 600
 OUTAGE_WINDOW = 300
 RETRY_SECONDS = 60
 AGING_SECONDS = 1800
+SECONDS_PER_HOUR = 3600
+CENTS_PER_DOLLAR = 100
 
 
 @dataclass
@@ -56,10 +59,10 @@ class Node:
     idle_since: int | None = None
     terminated_at: int | None = None
 
-    def public(self, used):
+    def public(self, used_gpus):
         values = asdict(self)
         del values["boot_event_at"], values["boot_fails"]
-        return {**values, "type": NODE_TYPES[self.gpus][0], "used_gpus": used}
+        return {**values, "type": NODE_TYPES[self.gpus][0], "used_gpus": used_gpus}
 
 
 class CapacityUnavailable(Exception):
@@ -134,8 +137,8 @@ class Broker:
             raise ValueError("team must contain 1–64 characters")
         if type(gpus) is not int or gpus not in GPU_REQUESTS:
             raise ValueError("gpus must be 1, 2, 4 or 8")
-        if type(estimated_minutes) is not int or not 1 <= estimated_minutes <= 525600:
-            raise ValueError("estimated_minutes must be an integer from 1 to 525600")
+        if type(estimated_minutes) is not int or not 1 <= estimated_minutes <= MAX_ESTIMATED_MINUTES:
+            raise ValueError(f"estimated_minutes must be an integer from 1 to {MAX_ESTIMATED_MINUTES}")
         if priority not in PRIORITIES:
             raise ValueError("priority must be low, normal or high")
         if not isinstance(key, str) or not key.strip() or len(key) > 128:
@@ -184,56 +187,74 @@ class Broker:
     def queue_order(self, job):
         if self.policy == "fifo":
             return (job.submitted_at, job.id)
-        priority = min(2, PRIORITIES.index(job.priority) + (self.now - job.submitted_at) // AGING_SECONDS)
-        return (-priority, self.last_grant.get(job.team, 0), job.submitted_at, job.id)
+        priority_level = PRIORITIES.index(job.priority)
+        age_promotions = (self.now - job.submitted_at) // AGING_SECONDS
+        effective_priority = min(len(PRIORITIES) - 1, priority_level + age_promotions)
+        return (-effective_priority, self.last_grant.get(job.team, 0), job.submitted_at, job.id)
 
-    def grant(self, team):
+    def record_team_grant(self, team: str) -> None:
         self.grants += 1
         self.last_grant[team] = self.grants
 
-    def schedule(self):
-        active = self.active_nodes()
-        used = self.used_gpus()
-        reserved = {}
-        pending = [job for job in self.jobs.values() if job.status == "queued"]
+    def schedule(self) -> None:
+        active_nodes = self.active_nodes()
+        used_gpus = self.used_gpus()
+        reserved_gpus: dict[int, int] = {}
+        queued_jobs = [job for job in self.jobs.values() if job.status == "queued"]
         if self.retry_at is not None and self.now >= self.retry_at:
             self.retry_at = None
-        while pending:
-            job = min(pending, key=self.queue_order)
-            pending.remove(job)
-            eligible = sorted(
-                (node for node in active if node.team == job.team),
-                key=lambda node: (node.gpus - used.get(node.id, 0), node.id),
+        while queued_jobs:
+            job = min(queued_jobs, key=self.queue_order)
+            queued_jobs.remove(job)
+            team_nodes = sorted(
+                (node for node in active_nodes if node.team == job.team),
+                key=lambda node: (node.gpus - used_gpus.get(node.id, 0), node.id),
             )
-            ready = next((node for node in eligible if node.status == "ready"
-                          and node.gpus - used.get(node.id, 0) >= job.gpus), None)
-            if ready:
-                job.status = "running"
-                job.node_id = ready.id
-                job.started_at = self.now
-                ready.idle_since = None
-                used[ready.id] = used.get(ready.id, 0) + job.gpus
-                self.grant(job.team)
+            ready_node = self._find_fitting_node(team_nodes, "ready", job.gpus, used_gpus)
+            if ready_node is not None:
+                self._start_job(job, ready_node)
+                used_gpus[ready_node.id] = used_gpus.get(ready_node.id, 0) + job.gpus
                 continue
 
-            booting = next((node for node in eligible if node.status == "booting"
-                            and node.gpus - reserved.get(node.id, 0) >= job.gpus), None)
-            if booting:
-                reserved[booting.id] = reserved.get(booting.id, 0) + job.gpus
-            elif len(active) < NODE_LIMIT and self.retry_at is None:
-                capacity = next(size for size in NODE_TYPES if size >= job.gpus)
-                try:
-                    node = self.provider.launch_node(len(self.nodes) + 1, job.team, capacity, self.now)
-                except CapacityUnavailable:
-                    self.retry_at = self.now + RETRY_SECONDS
-                    self.capacity_rejections += 1
-                else:
-                    self.nodes[node.id] = node
-                    active.append(node)
-                    reserved[node.id] = job.gpus
-                    self.grant(job.team)
+            booting_node = self._find_fitting_node(team_nodes, "booting", job.gpus, reserved_gpus)
+            if booting_node is not None:
+                reserved_gpus[booting_node.id] = reserved_gpus.get(booting_node.id, 0) + job.gpus
+            elif len(active_nodes) < NODE_LIMIT and self.retry_at is None:
+                launched_node = self._launch_node_for_job(job)
+                if launched_node is not None:
+                    active_nodes.append(launched_node)
+                    reserved_gpus[launched_node.id] = job.gpus
 
-    def next_event(self):
+    @staticmethod
+    def _find_fitting_node(
+        nodes: list[Node], status: str, requested_gpus: int, claimed_gpus: dict[int, int],
+    ) -> Node | None:
+        for node in nodes:
+            free_gpus = node.gpus - claimed_gpus.get(node.id, 0)
+            if node.status == status and free_gpus >= requested_gpus:
+                return node
+        return None
+
+    def _start_job(self, job: Job, node: Node) -> None:
+        job.status = "running"
+        job.node_id = node.id
+        job.started_at = self.now
+        node.idle_since = None
+        self.record_team_grant(job.team)
+
+    def _launch_node_for_job(self, job: Job) -> Node | None:
+        capacity = next(size for size in NODE_TYPES if size >= job.gpus)
+        try:
+            node = self.provider.launch_node(len(self.nodes) + 1, job.team, capacity, self.now)
+        except CapacityUnavailable:
+            self.retry_at = self.now + RETRY_SECONDS
+            self.capacity_rejections += 1
+            return None
+        self.nodes[node.id] = node
+        self.record_team_grant(job.team)
+        return node
+
+    def next_event_time(self) -> int | None:
         events = [job.completion_at for job in self.jobs.values() if job.status == "running"]
         for node in self.active_nodes():
             if node.status == "booting":
@@ -244,67 +265,79 @@ class Broker:
             events.append(self.retry_at)
         return min(events, default=None)
 
-    def advance(self, target, *, schedule_at_target=True):
-        if target < self.now:
+    def advance(self, target_time: int, *, schedule_at_target: bool = True) -> None:
+        if target_time < self.now:
             raise ValueError("The clock cannot move backward")
-        while (event := self.next_event()) is not None and event <= target:
-            self.now = event
-            for job in self.jobs.values():
-                if job.status == "running" and job.completion_at == event:
-                    self.finish(job, job.simulated_outcome)
-            for node in self.active_nodes():
-                if node.status == "booting" and node.boot_event_at == event:
-                    if node.boot_fails:
-                        self.provider.terminate_node(node, event, "failed")
-                    else:
-                        node.status = "ready"
-                        node.ready_at = node.idle_since = event
-                elif node.idle_since is not None and event - node.idle_since > self.idle_seconds:
-                    self.provider.terminate_node(node, event)
-            if event < target or schedule_at_target:
-                self.schedule()
-            else:
+        while True:
+            event_time = self.next_event_time()
+            if event_time is None or event_time > target_time:
                 break
-        self.now = target
+            self.now = event_time
+            self._process_current_events()
+            if event_time == target_time and not schedule_at_target:
+                break
+            self.schedule()
+        self.now = target_time
+
+    def _process_current_events(self) -> None:
+        for job in self.jobs.values():
+            if job.status == "running" and job.completion_at == self.now:
+                self.finish(job, job.simulated_outcome)
+
+        for node in self.active_nodes():
+            if node.status == "booting" and node.boot_event_at == self.now:
+                if node.boot_fails:
+                    self.provider.terminate_node(node, self.now, "failed")
+                else:
+                    node.status = "ready"
+                    node.ready_at = self.now
+                    node.idle_since = self.now
+                continue
+            if node.idle_since is None:
+                continue
+            if self.now - node.idle_since > self.idle_seconds:
+                self.provider.terminate_node(node, self.now)
 
     def cost(self, start, end):
         if start > end or end > self.now:
             raise ValueError("Use a start on or before end, with end at or before the simulated clock")
 
-        def overlap(first, last):
+        def seconds_in_window(first, last):
             return max(0, min(end, last) - max(start, first))
 
         teams = {}
 
         def team_totals(team):
-            return teams.setdefault(team, {"gpu_seconds": 0, "cost_units": 0})
+            return teams.setdefault(team, {"gpu_seconds": 0, "cent_seconds": 0})
 
         for job in self.jobs.values():
             if job.started_at is not None:
-                seconds = overlap(job.started_at, job.finished_at if job.finished_at is not None else self.now)
+                stop = job.finished_at if job.finished_at is not None else self.now
+                seconds = seconds_in_window(job.started_at, stop)
                 if seconds:
                     team_totals(job.team)["gpu_seconds"] += job.gpus * seconds
         for node in self.nodes.values():
             stop = node.terminated_at if node.terminated_at is not None else self.now
-            seconds = overlap(node.launched_at, stop)
-            # Put the minimum-charge true-up in the window containing the final live second.
+            seconds = seconds_in_window(node.launched_at, stop)
+            # Add any remaining minimum charge to the window containing the last live second.
             if node.terminated_at is not None and start < stop <= end:
                 seconds += max(0, MINIMUM_SECONDS - (stop - node.launched_at))
             if seconds:
-                team_totals(node.team)["cost_units"] += seconds * NODE_TYPES[node.gpus][1]
+                _, hourly_price_cents = NODE_TYPES[node.gpus]
+                team_totals(node.team)["cent_seconds"] += seconds * hourly_price_cents
 
-        def public(totals):
+        def report_totals(totals):
             return {
-                "gpu_hours": totals["gpu_seconds"] / 3600,
-                "cost_usd": totals["cost_units"] / 360000,
+                "gpu_hours": totals["gpu_seconds"] / SECONDS_PER_HOUR,
+                "cost_usd": totals["cent_seconds"] / (SECONDS_PER_HOUR * CENTS_PER_DOLLAR),
             }
 
         return {
             "start": start,
             "end": end,
-            "teams": [{"team": team, **public(totals)} for team, totals in sorted(teams.items())],
-            **public({field: sum(team[field] for team in teams.values())
-                      for field in ("gpu_seconds", "cost_units")}),
+            "teams": [{"team": team, **report_totals(totals)} for team, totals in sorted(teams.items())],
+            **report_totals({field: sum(team[field] for team in teams.values())
+                             for field in ("gpu_seconds", "cent_seconds")}),
         }
 
 
