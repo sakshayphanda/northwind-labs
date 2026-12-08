@@ -1,11 +1,13 @@
-import { CurrencyPipe, DatePipe, DecimalPipe, TitleCasePipe } from '@angular/common';
+import { CurrencyPipe, DatePipe, DecimalPipe } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 
 import { BrokerApi } from './broker-api';
 import type { BrokerState, Job } from './broker-models';
+import { JobQueue, type JobTab } from './job-queue/job-queue';
+import { NodePool } from './node-pool/node-pool';
+import { TeamCosts } from './team-costs/team-costs';
 
-type JobTab = 'queued' | 'running' | 'history';
 const DASHBOARD_SECTIONS = [
   { id: 'overview', label: 'Overview', icon: 'grid-icon', glyph: '' },
   { id: 'queue', label: 'Job queue', icon: 'list-icon', glyph: '' },
@@ -15,7 +17,7 @@ const DASHBOARD_SECTIONS = [
 
 @Component({
   selector: 'broker-app',
-  imports: [CurrencyPipe, DatePipe, DecimalPipe, TitleCasePipe],
+  imports: [CurrencyPipe, DatePipe, DecimalPipe, JobQueue, NodePool, TeamCosts],
   templateUrl: './dashboard.html',
   styleUrl: './dashboard.css',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -36,25 +38,12 @@ export class Dashboard {
 
   private readonly jobs = computed(() => this.state()?.jobs ?? []);
   protected readonly nodes = computed(() => this.state()?.nodes ?? []);
-  protected readonly teams = computed(() => [...new Set(this.jobs().map(job => job.team))].sort());
   protected readonly queued = computed(() => this.jobs().filter(job => job.status === 'queued').length);
   protected readonly running = computed(() => this.jobs().filter(job => job.status === 'running').length);
   protected readonly used = computed(() => this.nodes().reduce((total, node) => total + node.used_gpus, 0));
   protected readonly capacity = computed(() => this.nodes().reduce(
     (total, node) => total + (node.status === 'ready' ? node.gpus : 0), 0,
   ));
-  protected readonly costRows = computed(() => [...(this.state()?.cost.teams ?? [])].sort(
-    (a, b) => b.cost_usd - a.cost_usd || a.team.localeCompare(b.team),
-  ));
-  protected readonly visibleJobs = computed(() => {
-    const tab = this.tab();
-    const team = this.team();
-    return this.jobs().filter(job => {
-      const isCurrent = job.status === 'queued' || job.status === 'running';
-      const match = tab === 'history' ? !isCurrent : job.status === tab;
-      return match && (!team || team === job.team);
-    });
-  });
 
   constructor() {
     void this.refresh();
@@ -78,8 +67,8 @@ export class Dashboard {
     await this.runAndRefresh(() => this.api.advanceClock(300));
   }
 
-  protected async cancel(job: Job) {
-    await this.runAndRefresh(() => this.api.cancelJob(job.id));
+  protected async cancel(jobId: number) {
+    await this.runAndRefresh(() => this.api.cancelJob(jobId));
   }
 
   protected openSubmission(dialog: HTMLDialogElement) {
@@ -124,18 +113,6 @@ export class Dashboard {
     } finally {
       this.busy.set(false);
     }
-  }
-
-  protected jobId(id: number) {
-    return `J-${String(id).padStart(4, '0')}`;
-  }
-
-  protected nodeId(id: number) {
-    return `N-${String(id).padStart(3, '0')}`;
-  }
-
-  protected wait(job: Job, now: number) {
-    return Math.floor(((job.started_at ?? now) - job.submitted_at) / 60);
   }
 
   private async load() {

@@ -1,0 +1,11 @@
+.cost-team { font-weight: 650; }
+.cost-table th:nth-last-child(-n + 2), .cost-table td:nth-last-child(-n + 2) { text-align: right; font-variant-numeric: tabular-nums; }
+.cost-table td:last-child { font-weight: 650; }
+.share { display: flex; align-items: center; gap: 9px; color: var(--muted); }
+.share-track { display: inline-block; width: clamp(54px, 14vw, 180px); height: 6px; border-radius: 9px; background: #eeebf7; }
+.share-track span { display: block; height: 100%; border-radius: inherit; background: #7360ea; }
+
+@media (max-width: 390px) {
+  .cost-table th, .cost-table td { padding-inline: 7px; }
+  .share { gap: 4px; }
+}

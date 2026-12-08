@@ -1,0 +1,26 @@
+<header class="panel-header">
+  <div><h2 id="cost-heading">Cost by team</h2><p>Includes provisioning, idle time, and node minimum charges.</p></div>
+  <select aria-label="Cost reporting window" #windowSelect [value]="windowSeconds()" [disabled]="busy()" (change)="windowChanged.emit(windowSelect.value)">
+    <option value="0">All time</option>
+    <option value="3600">Last hour</option>
+    <option value="86400">Last 24 hours</option>
+  </select>
+</header>
+<div class="table-scroll" tabindex="0" role="region" aria-labelledby="cost-heading">
+  <table class="cost-table">
+    <thead><tr><th scope="col">Team</th><th scope="col">Share of spend</th><th scope="col">GPU-hours</th><th scope="col">Cost (USD)</th></tr></thead>
+    <tbody>
+      @for (cost of costRows(); track cost.team) {
+        @let share = report().cost_usd ? cost.cost_usd / report().cost_usd : 0;
+        <tr>
+          <td class="cost-team">{{ cost.team | titlecase }}</td>
+          <td><div class="share"><span class="share-track" aria-hidden="true"><span [style.width.%]="100 * share"></span></span><span>{{ 100 * share | number:'1.0-0' }}%</span></div></td>
+          <td>{{ cost.gpu_hours | number:'1.2-2' }}</td>
+          <td>{{ cost.cost_usd | currency:'USD' }}</td>
+        </tr>
+      } @empty {
+        <tr><td colspan="4" class="empty">No spend in this reporting window.</td></tr>
+      }
+    </tbody>
+  </table>
+</div>

@@ -1,0 +1,9 @@
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.tabs { display: flex; gap: 17px; padding: 0 18px; border-bottom: 1px solid var(--line); }
+.tabs button { position: relative; padding: 9px 1px 11px; border: 0; background: transparent; color: var(--muted); white-space: nowrap; font-size: 12px; font-weight: 650; }
+.tabs button.selected { color: var(--primary); }
+.tabs button.selected::after { content: ""; position: absolute; inset: auto 0 -1px; height: 2px; background: var(--primary); }
+.tabs button span { margin-left: 3px; }
+.identifier { font: 650 12px ui-monospace, Menlo, monospace; color: #3a4164; }
+.text-button { padding: 3px; border: 0; background: transparent; color: #5540b6; font-size: 12px; }
+.text-button:hover:not(:disabled) { text-decoration: underline; }

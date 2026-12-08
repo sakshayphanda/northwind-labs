@@ -1,0 +1,22 @@
+<header class="panel-header">
+  <div><h2 id="nodes-heading">Node pool</h2><p>GPU capacity by node.</p></div>
+  <span class="count">{{ nodes().length }} / {{ nodeLimit() }} nodes</span>
+</header>
+<div class="node-list" tabindex="0" role="region" aria-labelledby="nodes-heading">
+  @for (node of nodes(); track node.id) {
+    <article class="node">
+      <span class="node-icon nodes-icon" aria-hidden="true"></span>
+      <div class="node-detail">
+        <strong>{{ nodeId(node.id) }}</strong>
+        <small>{{ node.type }} · {{ node.team | titlecase }}</small>
+        <meter [min]="0" [max]="node.gpus" [value]="node.used_gpus" [attr.aria-label]="'GPU use on ' + nodeId(node.id)"></meter>
+      </div>
+      <div class="node-state">
+        <span class="badge" [class]="node.status">{{ node.status | titlecase }}</span>
+        <small>{{ node.used_gpus }} / {{ node.gpus }} GPUs</small>
+      </div>
+    </article>
+  } @empty {
+    <p class="empty">No live nodes. Submit a job to provision capacity.</p>
+  }
+</div>

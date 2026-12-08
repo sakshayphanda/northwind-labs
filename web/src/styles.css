@@ -18,3 +18,5 @@ button:disabled, select:disabled { cursor: default; opacity: .55; }
 a { color: inherit; text-decoration: none; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 h1, h2, p { margin: 0; }
+select, input { min-width: 0; border: 1px solid #d8dbea; border-radius: 7px; color: #2a2e43; background: #fff; font-size: 13px; padding: 7px 9px; }
+.nodes-icon::before { content: ""; display: block; width: 13px; height: 5px; border: 1.5px solid currentColor; border-radius: 2px; box-shadow: 0 5px 0 -1px currentColor; transform: translateY(-2px); }
